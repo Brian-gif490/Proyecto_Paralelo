@@ -1,0 +1,16 @@
+{
+  "generado_por": "tsp_mpi",
+  "archivo_datos": "data/puntos_yacuiba.csv",
+  "puntos": 20,
+  "procesos": 3,
+  "nodos": 1,
+  "metodo": "mpi_openmp_2opt",
+  "distancia_km": 10.591428695,
+  "distancia_referencia_km": 10.591428695,
+  "delta_km": 0.000000000,
+  "t1_referencia_segundos": 0.000086787,
+  "tp_segundos": 0.002656870,
+  "speedup": 0.032665,
+  "eficiencia": 1.088838,
+  "verificado": true
+}

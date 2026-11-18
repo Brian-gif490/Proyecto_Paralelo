@@ -15,6 +15,7 @@ x-node-common: &node-common
     - ./scripts:/app/scripts
     - ./config:/app/config
     - ./bin:/app/bin
+    - ./web:/app/web
     - ssh_keys:/ssh-keys
   networks:
     - cluster_net

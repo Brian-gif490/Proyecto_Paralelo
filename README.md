@@ -51,11 +51,15 @@ Proyecto/
 │   ├── entrypoint.sh
 │   ├── run_mpi.sh
 │   └── run_seq.sh
-└── src/
-    ├── parallel/
-    │   └── tsp_mpi.c
-    └── sequential/
-        └── tsp_seq.c
+├── src/
+│   ├── parallel/
+│   │   └── tsp_mpi.c
+│   └── sequential/
+│       └── tsp_seq.c
+└── web/
+    ├── index.html
+    └── assets/
+        └── camion.png
 ```
 
 ## 4. Requisitos previos
@@ -196,30 +200,33 @@ Salida esperada (los tiempos varían según el hardware):
    ...
    [20] regreso al deposito (id=0)
 ------------------------------------------------------------
- Distancia total   : 17.047472 km
- Pasadas 2-opt     : 3
- T1 (secuencial)   : 0.000048943 s
- T1 (milisegundos) : 0.048943 ms
+ Distancia total   : 10.591429 km
+ Pasadas 2-opt     : 6
+============================================================
+=== TIEMPO DE EJECUCIÓN ===
+Tiempo Secuencial (T1): 0.0001 segundos
+Tiempo Secuencial (T1): 0.053778 milisegundos
+ JSON exportado    : web/data/ruta_resultado.json
 ============================================================
 ```
 
 La medición de `T1` utiliza `clock_gettime(CLOCK_MONOTONIC)`, que es un reloj monotónico de alta resolución y no se ve afectado por ajustes del reloj del sistema. `T1` incluye la construcción de la matriz de distancias y la fase de optimización (vecino más cercano + 2-opt), pero excluye la lectura del archivo CSV.
 
-## 9. Ejecución del smoke test MPI
+## 9. Ejecución del TSP paralelo MPI/OpenMP
 
-Ejecute el programa MPI con 3 procesos distribuidos entre los nodos:
+El script actualiza primero la referencia secuencial (`web/data/ruta_resultado.json`) y después lanza el TSP paralelo con 3 procesos distribuidos entre los nodos:
 
 ```bash
 bash scripts/run_mpi.sh
 ```
 
-Para lanzar una cantidad distinta de procesos:
+Para lanzar una cantidad distinta de procesos o de puntos:
 
 ```bash
-bash scripts/run_mpi.sh 6
+bash scripts/run_mpi.sh 6 data/puntos_yacuiba.csv
 ```
 
-El script utiliza el archivo `config/hostfile` y las opciones necesarias para ejecutar OpenMPI como `root` dentro de contenedores:
+El archivo `config/hostfile` y las opciones de OpenMPI se mantienen para ejecutar como `root` dentro de contenedores:
 
 ```bash
 mpirun --allow-run-as-root \
@@ -228,25 +235,34 @@ mpirun --allow-run-as-root \
   --bind-to none \
   --mca btl ^openib \
   --oversubscribe \
-  -np 3 /app/bin/tsp_mpi
+  -np 3 /app/bin/tsp_mpi data/puntos_yacuiba.csv
 ```
 
-Salida esperada (el orden de las líneas puede variar):
+Salida esperada (el orden de las líneas de ranks puede variar):
 
 ```text
-[MPI] rank 0/3 | host=master | pid=...
-[MPI] rank 1/3 | host=worker1 | pid=...
-[MPI] rank 2/3 | host=worker2 | pid=...
+[MPI] rank 0/3 | host=master
+[MPI] rank 1/3 | host=worker1
+[MPI] rank 2/3 | host=worker2
 
-[MPI] Nodos participantes (3):
-  - master
-  - worker1
-  - worker2
-[MPI] Allreduce(rank) = 3 (esperado 3) -> OK
-[MPI] Smoke test completado: 3 procesos en 3 nodo(s)
+============================================================
+ TSP paralelo MPI/OpenMP - Recoleccion de residuos solidos
+============================================================
+ Distancia total   : 10.591429 km
+ Pasadas 2-opt     : 6
+============================================================
+=== TIEMPO DE EJECUCIÓN ===
+Tiempo Paralelo (Tp) con 3 nodos: 0.0484 segundos
+Tiempo Paralelo (Tp) con 3 procesos: 0.0484 segundos
+Tiempo Secuencial (T1) de referencia: 0.0001 segundos
+Speedup (T1/Tp)    : 0.0011x
+Eficiencia         : 0.0%
+[VERIFICACIÓN] ¡Éxito! La ruta paralela coincide exactamente con la solución óptima esperada, distancia mínima: 10.591429 km
+ JSON de métricas  : web/data/metricas_cluster.json
+============================================================
 ```
 
-La verificación es correcta si aparecen los tres hostnames distintos y si la suma de rangos calculada con `MPI_Allreduce` coincide con el valor esperado.
+La verificación es correcta cuando la distancia paralela coincide con la referencia secuencial dentro de una tolerancia de `1e-6` km. `Tp` se mide con `MPI_Wtime()` como el máximo entre todos los ranks. Las métricas se exportan a `web/data/metricas_cluster.json` para que el panel web muestre valores reales.
 
 ## 10. Scripts disponibles
 
@@ -255,7 +271,7 @@ La verificación es correcta si aparecen los tres hostnames distintos y si la su
 | `scripts/build.sh` | Compila los programas dentro del nodo maestro. |
 | `scripts/compile.sh` | Ejecuta `make clean && make all` dentro del contenedor. |
 | `scripts/run_seq.sh` | Ejecuta el TSP secuencial en el nodo maestro. |
-| `scripts/run_mpi.sh` | Ejecuta el smoke test MPI con el número de procesos indicado. |
+| `scripts/run_mpi.sh` | Refresca la referencia secuencial y ejecuta el TSP MPI con el número de procesos indicado. |
 | `scripts/cluster_status.sh` | Muestra el estado del clúster, las IPs y prueba el acceso SSH. |
 | `scripts/entrypoint.sh` | Inicializa SSH, genera llaves y arranca `sshd` en cada nodo. |
 
@@ -410,15 +426,59 @@ docker compose down -v --rmi local
 - [x] Contenedores Ubuntu con OpenSSH Server y OpenMPI.
 - [x] Generación automática de llaves y acceso SSH sin contraseña.
 - [x] Programa secuencial `src/sequential/tsp_seq.c` con medición de `T1` mediante `clock_gettime`.
-- [x] Programa MPI preliminar `src/parallel/tsp_mpi.c` con verificación de rangos y hostnames.
+- [x] Programa MPI/OpenMP `src/parallel/tsp_mpi.c` con TSP paralelo, `MPI_Wtime()` y verificación contra la referencia secuencial.
 - [x] Datos sintéticos en `data/puntos_yacuiba.csv`.
 - [x] Scripts de compilación, ejecución y diagnóstico.
 - [x] Documentación de clonación, despliegue y ejecución.
+- [x] Interfaz web interactiva de visualización con Leaflet.js.
 
-## 16. Próximos pasos (Hito 3)
+## 16. Interfaz web de visualización (Leaflet.js)
 
-- Paralelizar el algoritmo TSP con OpenMPI.
-- Distribuir la construcción de la matriz de distancias o la exploración de vecindarios 2-opt.
-- Calcular métricas de desempeño: `T1`, `Tp`, speedup y eficiencia.
-- Ejecutar experimentos con distintos tamaños de instancia y número de procesos.
-- Comparar la calidad de la solución y el tiempo de cómputo entre la versión secuencial y la paralela.
+La carpeta `web/` contiene un panel de monitoreo ligero que no requiere compilación ni dependencias adicionales. La interfaz incluye:
+
+- Pestañas para alternar entre **Mapa de Rutas** y **Estadísticas del Clúster (MPI)**.
+- Mapa interactivo centrado en Yacuiba, Bolivia (`-22.025, -63.682`).
+- Marcadores numerados para las paradas del archivo `data/puntos_yacuiba.csv`.
+- Polilínea con la ruta óptima exportada por el programa C en `web/data/ruta_resultado.json`, con respaldo calculado en el navegador.
+- Icono personalizado del camión (`web/assets/camion.png`) con animación de recorrido.
+- Ventanas emergentes con la imagen del camión, nombre del barrio, hora estimada y estado de la ruta.
+- Panel de métricas reales (`T1`, `Tp`, speedup y eficiencia) leídas desde `web/data/metricas_cluster.json`; la telemetría de CPU permanece ilustrativa.
+
+### Cómo abrir la interfaz localmente
+
+Desde la raíz del proyecto, inicie un servidor HTTP simple:
+
+```bash
+python3 -m http.server 8000
+```
+
+Luego abra en el navegador:
+
+```text
+http://localhost:8000/web/
+```
+
+También puede usar otro puerto si el `8000` está ocupado:
+
+```bash
+python3 -m http.server 8080
+```
+
+y abrir `http://localhost:8080/web/`.
+
+Para detener el servidor, presione `Ctrl+C` en la terminal.
+
+### Notas
+
+- Se recomienda abrir la interfaz mediante el servidor HTTP para que el navegador pueda leer `data/puntos_yacuiba.csv`. Si se abre directamente como archivo (`file://`), la página utiliza una copia de respaldo embebida de los mismos datos.
+- La primera carga requiere conexión a Internet para descargar Leaflet desde el CDN y las teselas del mapa (CARTO/OpenStreetMap).
+- `Tp`, speedup y eficiencia se leen de `web/data/metricas_cluster.json` después de ejecutar `scripts/run_mpi.sh`. Si el archivo no existe, el panel muestra valores de ejemplo. La telemetría de CPU sigue siendo ilustrativa.
+
+## 17. Estado del Hito 3
+
+- [x] Paralelizar el algoritmo TSP con OpenMPI y OpenMP.
+- [x] Distribuir la exploración de vecindarios 2-opt entre procesos MPI.
+- [x] Calcular métricas de desempeño: `T1`, `Tp`, speedup y eficiencia.
+- [x] Validar que la distancia paralela coincida con la referencia secuencial.
+- [x] Exportar `web/data/metricas_cluster.json` y consumirlo desde el panel web.
+- [ ] Ejecutar experimentos con instancias más grandes para observar speedup positivo; con 20 puntos el costo de comunicación MPI domina el tiempo total.

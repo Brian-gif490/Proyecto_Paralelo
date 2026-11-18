@@ -5,9 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <time.h>
 
 #define MAX_POINTS 4096
+#define MAX_PASSES 10000
+#define MAX_HISTORY (MAX_PASSES + 2)
 #define EARTH_RADIUS_KM 6371.0088
 #define PI 3.14159265358979323846
 
@@ -191,15 +195,166 @@ static double tour_length(const double *dist, int n, const int *tour)
     return total;
 }
 
-static int two_opt(const double *dist, int n, int *tour)
+static int ensure_parent_dir(const char *path)
+{
+    char buffer[512];
+    char *slash;
+    size_t len;
+
+    len = strlen(path);
+    if (len == 0 || len >= sizeof(buffer)) {
+        return -1;
+    }
+
+    snprintf(buffer, sizeof(buffer), "%s", path);
+    slash = strrchr(buffer, '/');
+    if (slash == NULL) {
+        return 0;
+    }
+
+    *slash = '\0';
+    if (buffer[0] == '\0') {
+        return 0;
+    }
+
+    for (char *p = buffer + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(buffer, 0777) != 0 && errno != EEXIST) {
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+
+    if (mkdir(buffer, 0777) != 0 && errno != EEXIST) {
+        return -1;
+    }
+
+    return 0;
+}
+
+static void print_json_string(FILE *fp, const char *value)
+{
+    fputc('"', fp);
+    for (const unsigned char *p = (const unsigned char *)value; *p != '\0'; p++) {
+        switch (*p) {
+        case '"':
+            fputs("\\\"", fp);
+            break;
+        case '\\':
+            fputs("\\\\", fp);
+            break;
+        case '\b':
+            fputs("\\b", fp);
+            break;
+        case '\f':
+            fputs("\\f", fp);
+            break;
+        case '\n':
+            fputs("\\n", fp);
+            break;
+        case '\r':
+            fputs("\\r", fp);
+            break;
+        case '\t':
+            fputs("\\t", fp);
+            break;
+        default:
+            if (*p < 0x20) {
+                fprintf(fp, "\\u%04x", *p);
+            } else {
+                fputc(*p, fp);
+            }
+            break;
+        }
+    }
+    fputc('"', fp);
+}
+
+static int write_result_json(const char *path, const char *csv_path,
+                             const Point *points, const int *tour, int n,
+                             int passes, double total_km,
+                             const double *history, int history_count,
+                             double elapsed_seconds)
+{
+    FILE *fp;
+
+    if (ensure_parent_dir(path) != 0) {
+        fprintf(stderr, "ERROR: no se pudo crear el directorio para '%s': %s\n",
+                path, strerror(errno));
+        return -1;
+    }
+
+    fp = fopen(path, "w");
+    if (fp == NULL) {
+        fprintf(stderr, "ERROR: no se pudo escribir '%s': %s\n",
+                path, strerror(errno));
+        return -1;
+    }
+
+    fprintf(fp, "{\n");
+    fprintf(fp, "  \"generado_por\": \"tsp_seq\",\n");
+    fprintf(fp, "  \"archivo_datos\": ");
+    print_json_string(fp, csv_path);
+    fprintf(fp, ",\n");
+    fprintf(fp, "  \"puntos\": %d,\n", n);
+    fprintf(fp, "  \"metodo\": \"vecino_mas_cercano_2opt\",\n");
+    fprintf(fp, "  \"distancia_km\": %.9f,\n", total_km);
+    fprintf(fp, "  \"pasadas_2opt\": %d,\n", passes);
+    fprintf(fp, "  \"t1_segundos\": %.9f,\n", elapsed_seconds);
+    fprintf(fp, "  \"historial_distancias\": [");
+
+    for (int i = 0; i < history_count; i++) {
+        fprintf(fp, "%s%.9f", i == 0 ? "" : ", ", history[i]);
+    }
+
+    fprintf(fp, "],\n");
+    fprintf(fp, "  \"ruta\": [\n");
+
+    for (int i = 0; i < n; i++) {
+        int idx = tour[i];
+
+        fprintf(fp, "    {\"orden\": %d, \"id\": %d, \"nombre\": ",
+                i, points[idx].id);
+        print_json_string(fp, points[idx].name);
+        fprintf(fp, ", \"lat\": %.9f, \"lon\": %.9f}%s\n",
+                points[idx].lat, points[idx].lon, i == n - 1 ? "" : ",");
+    }
+
+    fprintf(fp, "  ]\n");
+    fprintf(fp, "}\n");
+
+    if (fclose(fp) != 0) {
+        fprintf(stderr, "ERROR: no se pudo cerrar '%s': %s\n",
+                path, strerror(errno));
+        return -1;
+    }
+
+    return 0;
+}
+
+static int two_opt(const double *dist, int n, int *tour,
+                   double *history, int max_history, int *history_count)
 {
     int improved = 1;
     int passes = 0;
-    const int max_passes = 10000;
+    const int max_passes = MAX_PASSES;
+
+    if (history != NULL && history_count != NULL) {
+        *history_count = 0;
+        if (max_history > 0) {
+            history[0] = tour_length(dist, n, tour);
+            *history_count = 1;
+        }
+    }
 
     while (improved && passes < max_passes) {
+        int best_i = -1;
+        int best_k = -1;
+        double best_gain = 0.0;
+
         improved = 0;
-        passes++;
 
         for (int i = 0; i < n - 1; i++) {
             for (int k = i + 1; k < n; k++) {
@@ -209,6 +364,7 @@ static int two_opt(const double *dist, int n, int *tour)
                 int d;
                 double before;
                 double after;
+                double gain;
 
                 if (i == 0 && k == n - 1) {
                     continue;
@@ -221,22 +377,36 @@ static int two_opt(const double *dist, int n, int *tour)
 
                 before = dist[(size_t)a * n + b] + dist[(size_t)c * n + d];
                 after = dist[(size_t)a * n + c] + dist[(size_t)b * n + d];
+                gain = before - after;
 
-                if (after + 1e-12 < before) {
-                    int left = i + 1;
-                    int right = k;
-
-                    while (left < right) {
-                        int tmp = tour[left];
-                        tour[left] = tour[right];
-                        tour[right] = tmp;
-                        left++;
-                        right--;
-                    }
-
-                    improved = 1;
+                if (gain > best_gain + 1e-12) {
+                    best_gain = gain;
+                    best_i = i;
+                    best_k = k;
                 }
             }
+        }
+
+        if (best_i < 0 || best_k < 0) {
+            break;
+        }
+
+        int left = best_i + 1;
+        int right = best_k;
+        while (left < right) {
+            int tmp = tour[left];
+            tour[left] = tour[right];
+            tour[right] = tmp;
+            left++;
+            right--;
+        }
+
+        improved = 1;
+        passes++;
+
+        if (history != NULL && history_count != NULL && *history_count < max_history) {
+            history[*history_count] = tour_length(dist, n, tour);
+            (*history_count)++;
         }
     }
 
@@ -246,15 +416,22 @@ static int two_opt(const double *dist, int n, int *tour)
 int main(int argc, char **argv)
 {
     const char *csv_path = (argc > 1) ? argv[1] : "data/puntos_yacuiba.csv";
+    const char *json_path = (argc > 2) ? argv[2] : getenv("TSP_RESULT_JSON");
     Point *points;
     double *dist;
+    double *history;
     int *tour;
     int n;
     int passes;
+    int history_count = 0;
     double total_km;
     double t_start;
     double t_end;
     double t1;
+
+    if (json_path == NULL || json_path[0] == '\0') {
+        json_path = "web/data/ruta_resultado.json";
+    }
 
     points = calloc(MAX_POINTS, sizeof(Point));
     if (points == NULL) {
@@ -286,8 +463,17 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    history = malloc((size_t)MAX_HISTORY * sizeof(double));
+    if (history == NULL) {
+        fprintf(stderr, "ERROR: memoria insuficiente para el historial\n");
+        free(tour);
+        free(dist);
+        free(points);
+        return EXIT_FAILURE;
+    }
+
     nearest_neighbor(dist, n, tour);
-    passes = two_opt(dist, n, tour);
+    passes = two_opt(dist, n, tour, history, MAX_HISTORY, &history_count);
     total_km = tour_length(dist, n, tour);
     t_end = now_seconds();
     t1 = t_end - t_start;
@@ -312,10 +498,19 @@ int main(int argc, char **argv)
     printf("------------------------------------------------------------\n");
     printf(" Distancia total   : %.6f km\n", total_km);
     printf(" Pasadas 2-opt     : %d\n", passes);
-    printf(" T1 (secuencial)   : %.9f s\n", t1);
-    printf(" T1 (milisegundos) : %.6f ms\n", t1 * 1e3);
+    printf("============================================================\n");
+    printf("=== TIEMPO DE EJECUCIÓN ===\n");
+    printf("Tiempo Secuencial (T1): %.4f segundos\n", t1);
+    printf("Tiempo Secuencial (T1): %.6f milisegundos\n", t1 * 1e3);
+
+    if (write_result_json(json_path, csv_path, points, tour, n,
+                          passes, total_km, history, history_count, t1) == 0) {
+        printf(" JSON exportado    : %s\n", json_path);
+    }
+
     printf("============================================================\n");
 
+    free(history);
     free(tour);
     free(dist);
     free(points);
