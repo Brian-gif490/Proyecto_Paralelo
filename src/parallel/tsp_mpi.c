@@ -10,41 +10,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define MAX_POINTS 4096
-#define MAX_PASSES 10000
-#define EARTH_RADIUS_KM 6371.0088
-#define PI 3.14159265358979323846
+#include "../common/tsp_common.h"
+
 #define KM_TOLERANCE 1e-6
-
-typedef struct {
-    int id;
-    char name[128];
-    double lat;
-    double lon;
-} Point;
-
-static double deg2rad(double degrees)
-{
-    return degrees * PI / 180.0;
-}
-
-static double haversine_km(const Point *a, const Point *b)
-{
-    const double lat1 = deg2rad(a->lat);
-    const double lat2 = deg2rad(b->lat);
-    const double dlat = lat2 - lat1;
-    const double dlon = deg2rad(b->lon - a->lon);
-    const double sin_dlat = sin(dlat / 2.0);
-    const double sin_dlon = sin(dlon / 2.0);
-    double h = sin_dlat * sin_dlat +
-               cos(lat1) * cos(lat2) * sin_dlon * sin_dlon;
-
-    if (h > 1.0) {
-        h = 1.0;
-    }
-
-    return 2.0 * EARTH_RADIUS_KM * asin(sqrt(h));
-}
 
 static void trim(char *s)
 {
@@ -73,6 +41,7 @@ static int load_csv(const char *path, Point *points, int max_points)
     FILE *fp = fopen(path, "r");
     char line[512];
     int count = 0;
+    int line_number = 0;
 
     if (fp == NULL) {
         fprintf(stderr, "ERROR: no se pudo abrir '%s': %s\n",
@@ -85,29 +54,55 @@ static int load_csv(const char *path, Point *points, int max_points)
         char name[128];
         double lat;
         double lon;
+        Point point;
 
+        line_number++;
         line[strcspn(line, "\r\n")] = '\0';
 
         if (line[0] == '\0' || line[0] == '#') {
             continue;
         }
-
-        if (sscanf(line, "%d,%127[^,],%lf,%lf", &id, name, &lat, &lon) != 4) {
+        if (line_number == 1 && strncmp(line, "id,", 3) == 0) {
             continue;
         }
 
-        if (count >= max_points) {
-            fprintf(stderr, "ERROR: se excedio el maximo de %d puntos\n",
-                    max_points);
+        if (sscanf(line, "%d,%127[^,],%lf,%lf", &id, name, &lat, &lon) != 4) {
+            fprintf(stderr, "[rank] ERROR: linea %d mal formada en '%s'\n",
+                    line_number, path);
             fclose(fp);
             return -1;
         }
 
         trim(name);
-        points[count].id = id;
-        snprintf(points[count].name, sizeof(points[count].name), "%s", name);
-        points[count].lat = lat;
-        points[count].lon = lon;
+        point.id = id;
+        snprintf(point.name, sizeof(point.name), "%s", name);
+        point.lat = lat;
+        point.lon = lon;
+
+        if (!valid_point(&point)) {
+            fprintf(stderr, "[rank] ERROR: coordenadas o nombre invalidos en la linea %d de '%s'\n",
+                    line_number, path);
+            fclose(fp);
+            return -1;
+        }
+
+        for (int i = 0; i < count; i++) {
+            if (points[i].id == id) {
+                fprintf(stderr, "[rank] ERROR: id duplicado %d en la linea %d de '%s'\n",
+                        id, line_number, path);
+                fclose(fp);
+                return -1;
+            }
+        }
+
+        if (count >= max_points) {
+            fprintf(stderr, "[rank] ERROR: se excedio el maximo de %d puntos\n",
+                    max_points);
+            fclose(fp);
+            return -1;
+        }
+
+        points[count] = point;
         count++;
     }
 
@@ -139,7 +134,28 @@ static double *build_distance_matrix(const Point *points, int n)
     return dist;
 }
 
-static void nearest_neighbor(const double *dist, int n, int *tour)
+static int *build_light_matrix(const double *dist, int n)
+{
+    int *lights = malloc((size_t)n * (size_t)n * sizeof(int));
+
+    if (lights == NULL) {
+        fprintf(stderr, "ERROR: memoria insuficiente para la matriz de semaforos\n");
+        return NULL;
+    }
+
+    for (int i = 0; i < n; i++) {
+        lights[(size_t)i * n + i] = 0;
+        for (int j = i + 1; j < n; j++) {
+            int count = traffic_lights_on_leg(dist[(size_t)i * n + j]);
+            lights[(size_t)i * n + j] = count;
+            lights[(size_t)j * n + i] = count;
+        }
+    }
+
+    return lights;
+}
+
+static void nearest_neighbor(const double *dist, const int *lights, int n, int *tour)
 {
     unsigned char *visited = calloc((size_t)n, sizeof(unsigned char));
     int current = 0;
@@ -154,13 +170,14 @@ static void nearest_neighbor(const double *dist, int n, int *tour)
 
     for (int step = 1; step < n; step++) {
         int best = -1;
-        double best_dist = INFINITY;
+        double best_cost = INFINITY;
 
         for (int j = 0; j < n; j++) {
             if (!visited[j]) {
-                double d = dist[(size_t)current * n + j];
-                if (d < best_dist) {
-                    best_dist = d;
+                double cost = leg_cost_minutes(dist[(size_t)current * n + j],
+                                               lights[(size_t)current * n + j]);
+                if (cost < best_cost) {
+                    best_cost = cost;
                     best = j;
                 }
             }
@@ -182,6 +199,32 @@ static double tour_length(const double *dist, int n, const int *tour)
         int from = tour[i];
         int to = tour[(i + 1) % n];
         total += dist[(size_t)from * n + to];
+    }
+
+    return total;
+}
+
+static double route_total_minutes(const double *dist, const int *lights, int n,
+                                  const int *tour)
+{
+    double minutes = 0.0;
+
+    for (int i = 0; i < n; i++) {
+        int from = tour[i];
+        int to = tour[(i + 1) % n];
+        minutes += leg_cost_minutes(dist[(size_t)from * n + to],
+                                    lights[(size_t)from * n + to]);
+    }
+
+    return minutes + (n - 1) * SERVICE_MIN_PER_STOP;
+}
+
+static int route_light_count(const int *lights, int n, const int *tour)
+{
+    int total = 0;
+
+    for (int i = 0; i < n; i++) {
+        total += lights[(size_t)tour[i] * n + tour[(i + 1) % n]];
     }
 
     return total;
@@ -264,12 +307,16 @@ static void print_json_string(FILE *fp, const char *value)
     fputc('"', fp);
 }
 
-static int read_reference(const char *path, double *ref_km, double *ref_t1)
+static int read_reference(const char *path, double *ref_km, double *ref_t1,
+                          double *ref_total_min, unsigned long long *ref_hash)
 {
     FILE *fp = fopen(path, "r");
     char line[512];
     int found_km = 0;
     int found_t1 = 0;
+    int found_total = 0;
+
+    *ref_hash = 0;
 
     if (fp == NULL) {
         return -1;
@@ -286,17 +333,29 @@ static int read_reference(const char *path, double *ref_km, double *ref_t1)
                 found_t1 = 1;
             }
         }
+        if (!found_total && strstr(line, "\"tiempo_total_estimado_minutos\"") != NULL) {
+            if (sscanf(line, "%*[^:]: %lf", ref_total_min) == 1) {
+                found_total = 1;
+            }
+        }
+        if (strstr(line, "\"tour_hash\"") != NULL) {
+            sscanf(line, "%*[^:]: %llu", ref_hash);
+        }
     }
 
     fclose(fp);
-    return (found_km && found_t1) ? 0 : -1;
+    return (found_km && found_t1 && found_total) ? 0 : -1;
 }
 
 static int write_metrics_json(const char *path, const char *csv_path, int n,
                               int processes, int nodes, double tp_seconds,
                               double t1_seconds, double best_km,
-                              double ref_km, int verified,
-                              double speedup, double efficiency)
+                               double ref_km, double best_total_min,
+                               double ref_total_min, int light_count,
+                               int converged, unsigned long long tour_hash,
+                               unsigned long long ref_hash, int hash_verified,
+                               int verified, double speedup, double efficiency)
+
 {
     FILE *fp;
 
@@ -321,14 +380,23 @@ static int write_metrics_json(const char *path, const char *csv_path, int n,
     fprintf(fp, "  \"puntos\": %d,\n", n);
     fprintf(fp, "  \"procesos\": %d,\n", processes);
     fprintf(fp, "  \"nodos\": %d,\n", nodes);
-    fprintf(fp, "  \"metodo\": \"mpi_openmp_2opt\",\n");
+    fprintf(fp, "  \"metodo\": \"mpi_openmp_2opt_tiempo_semaforos\",\n");
     fprintf(fp, "  \"distancia_km\": %.9f,\n", best_km);
     fprintf(fp, "  \"distancia_referencia_km\": %.9f,\n", ref_km);
     fprintf(fp, "  \"delta_km\": %.9f,\n", fabs(best_km - ref_km));
+    fprintf(fp, "  \"semaforos_estimados\": %d,\n", light_count);
+    fprintf(fp, "  \"tiempo_total_estimado_minutos\": %.6f,\n", best_total_min);
+    fprintf(fp, "  \"tiempo_total_referencia_minutos\": %.6f,\n", ref_total_min);
+    fprintf(fp, "  \"delta_tiempo_total_minutos\": %.6f,\n",
+            fabs(best_total_min - ref_total_min));
     fprintf(fp, "  \"t1_referencia_segundos\": %.9f,\n", t1_seconds);
     fprintf(fp, "  \"tp_segundos\": %.9f,\n", tp_seconds);
     fprintf(fp, "  \"speedup\": %.6f,\n", speedup);
     fprintf(fp, "  \"eficiencia\": %.6f,\n", efficiency);
+    fprintf(fp, "  \"convergio\": %s,\n", converged ? "true" : "false");
+    fprintf(fp, "  \"tour_hash\": %llu,\n", tour_hash);
+    fprintf(fp, "  \"tour_hash_referencia\": %llu,\n", ref_hash);
+    fprintf(fp, "  \"hash_verificado\": %s,\n", hash_verified ? "true" : "false");
     fprintf(fp, "  \"verificado\": %s\n", verified ? "true" : "false");
     fprintf(fp, "}\n");
 
@@ -354,6 +422,7 @@ int main(int argc, char **argv)
     const char *reference_path = (argc > 3) ? argv[3] : getenv("TSP_REFERENCE_JSON");
     Point *points = NULL;
     double *dist = NULL;
+    int *lights = NULL;
     int *tour = NULL;
     int *pair_i = NULL;
     int *pair_k = NULL;
@@ -361,13 +430,21 @@ int main(int argc, char **argv)
     int total_pairs = 0;
     int passes = 0;
     double best_km = 0.0;
+    double best_total_min = 0.0;
+    int light_count = 0;
     double t_start = 0.0;
     double t_end = 0.0;
     double tp_local = 0.0;
     double tp_seconds = 0.0;
     double ref_km = 0.0;
     double ref_t1 = 0.0;
+    double ref_total_min = 0.0;
+    unsigned long long tour_hash = 0;
+    unsigned long long ref_hash = 0;
     int have_ref = 0;
+    int have_hash = 0;
+    int converged = 0;
+    int hash_verified = 0;
     int verified = 0;
     double speedup = 0.0;
     double efficiency = 0.0;
@@ -397,8 +474,36 @@ int main(int argc, char **argv)
     }
 
     n = load_csv(csv_path, points, MAX_POINTS);
+    if (n < 0) {
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
     if (n < 2) {
         fprintf(stderr, "ERROR: se necesitan al menos 2 puntos\n");
+        free(points);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
+
+    int depot_index = find_depot_index(points, n);
+    if (depot_index < 0) {
+        fprintf(stderr, "ERROR: no se encontro el punto con id=0\n");
+        free(points);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
+    if (depot_index > 0) {
+        Point depot = points[0];
+        points[0] = points[depot_index];
+        points[depot_index] = depot;
+    }
+
+    int n_min = n;
+    int n_max = n;
+    MPI_Allreduce(&n, &n_min, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&n, &n_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (n_min != n_max) {
+        if (rank == 0) {
+            fprintf(stderr, "ERROR: los ranks no coinciden en el numero de puntos (%d..%d)\n",
+                    n_min, n_max);
+        }
         free(points);
         MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
     }
@@ -440,14 +545,20 @@ int main(int argc, char **argv)
     t_start = MPI_Wtime();
 
     dist = build_distance_matrix(points, n);
+    lights = build_light_matrix(dist, n);
     tour = malloc((size_t)n * sizeof(int));
     total_pairs = (n - 1) * n / 2;
     pair_i = malloc((size_t)total_pairs * sizeof(int));
     pair_k = malloc((size_t)total_pairs * sizeof(int));
 
-    if (dist == NULL || tour == NULL || pair_i == NULL || pair_k == NULL) {
+    if (dist == NULL || lights == NULL || tour == NULL || pair_i == NULL || pair_k == NULL) {
         fprintf(stderr, "ERROR: memoria insuficiente para la optimizacion\n");
         MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+    }
+
+    if (rank == 0 && size > total_pairs) {
+        fprintf(stderr, "ADVERTENCIA: %d procesos para %d pares 2-opt; habra ranks sin trabajo\n",
+                size, total_pairs);
     }
 
     int pair_index = 0;
@@ -459,9 +570,9 @@ int main(int argc, char **argv)
         }
     }
 
-    nearest_neighbor(dist, n, tour);
+    nearest_neighbor(dist, lights, n, tour);
 
-    while (passes <= MAX_PASSES) {
+    while (passes < MAX_PASSES) {
         double local_gain = 0.0;
         int local_p = INT_MAX;
 
@@ -479,8 +590,14 @@ int main(int argc, char **argv)
             int b = tour[(i + 1) % n];
             int c = tour[k];
             int d = tour[(k + 1) % n];
-            double before = dist[(size_t)a * n + b] + dist[(size_t)c * n + d];
-            double after = dist[(size_t)a * n + c] + dist[(size_t)b * n + d];
+            double before = leg_cost_minutes(dist[(size_t)a * n + b],
+                                             lights[(size_t)a * n + b])
+                + leg_cost_minutes(dist[(size_t)c * n + d],
+                                   lights[(size_t)c * n + d]);
+            double after = leg_cost_minutes(dist[(size_t)a * n + c],
+                                            lights[(size_t)a * n + c])
+                + leg_cost_minutes(dist[(size_t)b * n + d],
+                                   lights[(size_t)b * n + d]);
             double gain = before - after;
 
             if (gain > local_gain) {
@@ -505,8 +622,14 @@ int main(int argc, char **argv)
                 int b = tour[(i + 1) % n];
                 int c = tour[k];
                 int d = tour[(k + 1) % n];
-                double before = dist[(size_t)a * n + b] + dist[(size_t)c * n + d];
-                double after = dist[(size_t)a * n + c] + dist[(size_t)b * n + d];
+                double before = leg_cost_minutes(dist[(size_t)a * n + b],
+                                                 lights[(size_t)a * n + b])
+                    + leg_cost_minutes(dist[(size_t)c * n + d],
+                                       lights[(size_t)c * n + d]);
+                double after = leg_cost_minutes(dist[(size_t)a * n + c],
+                                                lights[(size_t)a * n + c])
+                    + leg_cost_minutes(dist[(size_t)b * n + d],
+                                       lights[(size_t)b * n + d]);
                 double gain = before - after;
 
                 if (gain > 1e-12 && fabs(gain - local_gain) <= 1e-12 && p < local_p) {
@@ -550,14 +673,20 @@ int main(int argc, char **argv)
     }
 
     best_km = tour_length(dist, n, tour);
+    best_total_min = route_total_minutes(dist, lights, n, tour);
+    light_count = route_light_count(lights, n, tour);
+    converged = passes < MAX_PASSES;
+    tour_hash = tour_hash_ids(points, tour, n);
     t_end = MPI_Wtime();
     tp_local = t_end - t_start;
     MPI_Allreduce(&tp_local, &tp_seconds, 1, MPI_DOUBLE, MPI_MAX,
                   MPI_COMM_WORLD);
 
     if (rank == 0) {
-        if (read_reference(reference_path, &ref_km, &ref_t1) == 0) {
+        if (read_reference(reference_path, &ref_km, &ref_t1, &ref_total_min,
+                           &ref_hash) == 0) {
             have_ref = 1;
+            have_hash = ref_hash != 0;
         }
     }
 
@@ -565,7 +694,15 @@ int main(int argc, char **argv)
     if (have_ref) {
         MPI_Bcast(&ref_km, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         MPI_Bcast(&ref_t1, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
-        verified = fabs(best_km - ref_km) <= KM_TOLERANCE;
+        MPI_Bcast(&ref_total_min, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        MPI_Bcast(&ref_hash, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
+        MPI_Bcast(&have_hash, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+        hash_verified = have_hash && tour_hash == ref_hash;
+        verified = fabs(best_km - ref_km) <= KM_TOLERANCE
+            && fabs(best_total_min - ref_total_min) <= KM_TOLERANCE
+            && (!have_hash || hash_verified);
+
         if (ref_t1 > 0.0 && tp_seconds > 0.0) {
             speedup = ref_t1 / tp_seconds;
             efficiency = speedup / (double)size * 100.0;
@@ -580,10 +717,14 @@ int main(int argc, char **argv)
         printf(" Puntos cargados   : %d\n", n);
         printf(" Procesos MPI      : %d\n", size);
         printf(" Nodos             : %d\n", unique_hosts);
-        printf(" Metodo            : vecino mas cercano + 2-opt distribuido\n");
+        printf(" Metodo            : vecino mas cercano + 2-opt distribuido por tiempo con semaforos\n");
         printf("------------------------------------------------------------\n");
         printf(" Distancia total   : %.6f km\n", best_km);
+        printf(" Semaforos         : %d (%.0f s espera efectiva)\n",
+               light_count, light_count * TRAFFIC_LIGHT_WAIT_SEC * TRAFFIC_LIGHT_STOP_PROB);
+        printf(" Tiempo total est. : %.2f min\n", best_total_min);
         printf(" Pasadas 2-opt     : %d\n", passes);
+        printf(" Convergencia      : %s\n", converged ? "si" : "no (limite de pasadas)");
         printf("============================================================\n");
         printf("=== TIEMPO DE EJECUCIÓN ===\n");
         printf("Tiempo Paralelo (Tp) con %d nodos: %.4f segundos\n",
@@ -595,8 +736,8 @@ int main(int argc, char **argv)
         printf("Eficiencia         : %.1f%%\n", efficiency);
 
         if (verified) {
-            printf("[VERIFICACIÓN] ¡Éxito! La ruta paralela coincide exactamente con la solución óptima esperada, distancia mínima: %.6f km\n",
-                   best_km);
+            printf("[VERIFICACIÓN] ¡Éxito! La ruta paralela coincide con la referencia en distancia, tiempo%s; distancia mínima: %.6f km\n",
+                   have_hash ? " y hash" : "", best_km);
         } else if (have_ref) {
             printf("[VERIFICACIÓN] ADVERTENCIA: distancia paralela %.6f km != referencia %.6f km\n",
                    best_km, ref_km);
@@ -606,8 +747,10 @@ int main(int argc, char **argv)
         }
 
         if (write_metrics_json(metrics_path, csv_path, n, size, unique_hosts,
-                               tp_seconds, ref_t1, best_km, ref_km, verified,
-                               speedup, efficiency) == 0) {
+                               tp_seconds, ref_t1, best_km, ref_km,
+                               best_total_min, ref_total_min, light_count,
+                               converged, tour_hash, ref_hash, hash_verified,
+                               verified, speedup, efficiency) == 0) {
             printf(" JSON de métricas  : %s\n", metrics_path);
         }
         printf("============================================================\n");
@@ -618,6 +761,7 @@ int main(int argc, char **argv)
     free(pair_k);
     free(pair_i);
     free(tour);
+    free(lights);
     free(dist);
     free(points);
 

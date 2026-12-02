@@ -9,18 +9,7 @@
 #include <sys/types.h>
 #include <time.h>
 
-#define MAX_POINTS 4096
-#define MAX_PASSES 10000
-#define MAX_HISTORY (MAX_PASSES + 2)
-#define EARTH_RADIUS_KM 6371.0088
-#define PI 3.14159265358979323846
-
-typedef struct {
-    int id;
-    char name[128];
-    double lat;
-    double lon;
-} Point;
+#include "../common/tsp_common.h"
 
 static double now_seconds(void)
 {
@@ -32,29 +21,6 @@ static double now_seconds(void)
     }
 
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
-
-static double deg2rad(double degrees)
-{
-    return degrees * PI / 180.0;
-}
-
-static double haversine_km(const Point *a, const Point *b)
-{
-    const double lat1 = deg2rad(a->lat);
-    const double lat2 = deg2rad(b->lat);
-    const double dlat = lat2 - lat1;
-    const double dlon = deg2rad(b->lon - a->lon);
-    const double sin_dlat = sin(dlat / 2.0);
-    const double sin_dlon = sin(dlon / 2.0);
-    double h = sin_dlat * sin_dlat +
-               cos(lat1) * cos(lat2) * sin_dlon * sin_dlon;
-
-    if (h > 1.0) {
-        h = 1.0;
-    }
-
-    return 2.0 * EARTH_RADIUS_KM * asin(sqrt(h));
 }
 
 static void trim(char *s)
@@ -84,6 +50,7 @@ static int load_csv(const char *path, Point *points, int max_points)
     FILE *fp = fopen(path, "r");
     char line[512];
     int count = 0;
+    int line_number = 0;
 
     if (fp == NULL) {
         fprintf(stderr, "ERROR: no se pudo abrir '%s': %s\n",
@@ -96,15 +63,45 @@ static int load_csv(const char *path, Point *points, int max_points)
         char name[128];
         double lat;
         double lon;
+        Point point;
 
+        line_number++;
         line[strcspn(line, "\r\n")] = '\0';
 
         if (line[0] == '\0' || line[0] == '#') {
             continue;
         }
+        if (line_number == 1 && strncmp(line, "id,", 3) == 0) {
+            continue;
+        }
 
         if (sscanf(line, "%d,%127[^,],%lf,%lf", &id, name, &lat, &lon) != 4) {
-            continue;
+            fprintf(stderr, "ERROR: linea %d mal formada en '%s'\n",
+                    line_number, path);
+            fclose(fp);
+            return -1;
+        }
+
+        trim(name);
+        point.id = id;
+        snprintf(point.name, sizeof(point.name), "%s", name);
+        point.lat = lat;
+        point.lon = lon;
+
+        if (!valid_point(&point)) {
+            fprintf(stderr, "ERROR: coordenadas o nombre invalidos en la linea %d de '%s'\n",
+                    line_number, path);
+            fclose(fp);
+            return -1;
+        }
+
+        for (int i = 0; i < count; i++) {
+            if (points[i].id == id) {
+                fprintf(stderr, "ERROR: id duplicado %d en la linea %d de '%s'\n",
+                        id, line_number, path);
+                fclose(fp);
+                return -1;
+            }
         }
 
         if (count >= max_points) {
@@ -114,11 +111,7 @@ static int load_csv(const char *path, Point *points, int max_points)
             return -1;
         }
 
-        trim(name);
-        points[count].id = id;
-        snprintf(points[count].name, sizeof(points[count].name), "%s", name);
-        points[count].lat = lat;
-        points[count].lon = lon;
+        points[count] = point;
         count++;
     }
 
@@ -147,7 +140,28 @@ static double *build_distance_matrix(const Point *points, int n)
     return dist;
 }
 
-static void nearest_neighbor(const double *dist, int n, int *tour)
+static int *build_light_matrix(const double *dist, int n)
+{
+    int *lights = malloc((size_t)n * (size_t)n * sizeof(int));
+
+    if (lights == NULL) {
+        fprintf(stderr, "ERROR: memoria insuficiente para la matriz de semaforos\n");
+        exit(EXIT_FAILURE);
+    }
+
+    for (int i = 0; i < n; i++) {
+        lights[(size_t)i * n + i] = 0;
+        for (int j = i + 1; j < n; j++) {
+            int count = traffic_lights_on_leg(dist[(size_t)i * n + j]);
+            lights[(size_t)i * n + j] = count;
+            lights[(size_t)j * n + i] = count;
+        }
+    }
+
+    return lights;
+}
+
+static void nearest_neighbor(const double *dist, const int *lights, int n, int *tour)
 {
     unsigned char *visited = calloc((size_t)n, sizeof(unsigned char));
     int current = 0;
@@ -162,13 +176,14 @@ static void nearest_neighbor(const double *dist, int n, int *tour)
 
     for (int step = 1; step < n; step++) {
         int best = -1;
-        double best_dist = INFINITY;
+        double best_cost = INFINITY;
 
         for (int j = 0; j < n; j++) {
             if (!visited[j]) {
-                double d = dist[(size_t)current * n + j];
-                if (d < best_dist) {
-                    best_dist = d;
+                double cost = leg_cost_minutes(dist[(size_t)current * n + j],
+                                               lights[(size_t)current * n + j]);
+                if (cost < best_cost) {
+                    best_cost = cost;
                     best = j;
                 }
             }
@@ -190,6 +205,32 @@ static double tour_length(const double *dist, int n, const int *tour)
         int from = tour[i];
         int to = tour[(i + 1) % n];
         total += dist[(size_t)from * n + to];
+    }
+
+    return total;
+}
+
+static double route_total_minutes(const double *dist, const int *lights, int n,
+                                  const int *tour)
+{
+    double minutes = 0.0;
+
+    for (int i = 0; i < n; i++) {
+        int from = tour[i];
+        int to = tour[(i + 1) % n];
+        minutes += leg_cost_minutes(dist[(size_t)from * n + to],
+                                    lights[(size_t)from * n + to]);
+    }
+
+    return minutes + (n - 1) * SERVICE_MIN_PER_STOP;
+}
+
+static int route_light_count(const int *lights, int n, const int *tour)
+{
+    int total = 0;
+
+    for (int i = 0; i < n; i++) {
+        total += lights[(size_t)tour[i] * n + tour[(i + 1) % n]];
     }
 
     return total;
@@ -274,9 +315,13 @@ static void print_json_string(FILE *fp, const char *value)
 
 static int write_result_json(const char *path, const char *csv_path,
                              const Point *points, const int *tour, int n,
-                             int passes, double total_km,
-                             const double *history, int history_count,
-                             double elapsed_seconds)
+                             int passes, double total_km, int light_count,
+                              double total_minutes, int converged,
+                              unsigned long long tour_hash,
+                              const double *history, int history_count,
+                              const double *history_time, int history_time_count,
+                              double elapsed_seconds)
+
 {
     FILE *fp;
 
@@ -299,14 +344,38 @@ static int write_result_json(const char *path, const char *csv_path,
     print_json_string(fp, csv_path);
     fprintf(fp, ",\n");
     fprintf(fp, "  \"puntos\": %d,\n", n);
-    fprintf(fp, "  \"metodo\": \"vecino_mas_cercano_2opt\",\n");
+    fprintf(fp, "  \"metodo\": \"vecino_mas_cercano_2opt_tiempo_semaforos\",\n");
     fprintf(fp, "  \"distancia_km\": %.9f,\n", total_km);
+    fprintf(fp, "  \"semaforos_estimados\": %d,\n", light_count);
+    fprintf(fp, "  \"espera_semaforos_segundos\": %.3f,\n",
+            light_count * TRAFFIC_LIGHT_WAIT_SEC * TRAFFIC_LIGHT_STOP_PROB);
+    fprintf(fp, "  \"tiempo_recorrido_minutos\": %.6f,\n",
+            total_km / AVG_OPERATION_SPEED_KMH * 60.0);
+    fprintf(fp, "  \"tiempo_recoleccion_minutos\": %.6f,\n",
+            (n > 1 ? n - 1 : 0) * SERVICE_MIN_PER_STOP);
+    fprintf(fp, "  \"tiempo_total_estimado_minutos\": %.6f,\n", total_minutes);
     fprintf(fp, "  \"pasadas_2opt\": %d,\n", passes);
+    fprintf(fp, "  \"convergio\": %s,\n", converged ? "true" : "false");
+    fprintf(fp, "  \"tour_hash\": %llu,\n", tour_hash);
+    fprintf(fp, "  \"tour_ids\": [");
+
+    for (int i = 0; i < n; i++) {
+        fprintf(fp, "%s%d", i == 0 ? "" : ", ", points[tour[i]].id);
+    }
+
+    fprintf(fp, "],\n");
     fprintf(fp, "  \"t1_segundos\": %.9f,\n", elapsed_seconds);
     fprintf(fp, "  \"historial_distancias\": [");
 
     for (int i = 0; i < history_count; i++) {
         fprintf(fp, "%s%.9f", i == 0 ? "" : ", ", history[i]);
+    }
+
+    fprintf(fp, "],\n");
+    fprintf(fp, "  \"historial_tiempo_total_minutos\": [");
+
+    for (int i = 0; i < history_time_count; i++) {
+        fprintf(fp, "%s%.6f", i == 0 ? "" : ", ", history_time[i]);
     }
 
     fprintf(fp, "],\n");
@@ -334,8 +403,10 @@ static int write_result_json(const char *path, const char *csv_path,
     return 0;
 }
 
-static int two_opt(const double *dist, int n, int *tour,
-                   double *history, int max_history, int *history_count)
+static int two_opt(const double *dist, const int *lights, int n, int *tour,
+                   double *history, int max_history, int *history_count,
+                   double *history_time, int max_history_time,
+                   int *history_time_count)
 {
     int improved = 1;
     int passes = 0;
@@ -346,6 +417,13 @@ static int two_opt(const double *dist, int n, int *tour,
         if (max_history > 0) {
             history[0] = tour_length(dist, n, tour);
             *history_count = 1;
+        }
+    }
+    if (history_time != NULL && history_time_count != NULL) {
+        *history_time_count = 0;
+        if (max_history_time > 0) {
+            history_time[0] = route_total_minutes(dist, lights, n, tour);
+            *history_time_count = 1;
         }
     }
 
@@ -375,8 +453,14 @@ static int two_opt(const double *dist, int n, int *tour,
                 c = tour[k];
                 d = tour[(k + 1) % n];
 
-                before = dist[(size_t)a * n + b] + dist[(size_t)c * n + d];
-                after = dist[(size_t)a * n + c] + dist[(size_t)b * n + d];
+                before = leg_cost_minutes(dist[(size_t)a * n + b],
+                                          lights[(size_t)a * n + b])
+                    + leg_cost_minutes(dist[(size_t)c * n + d],
+                                       lights[(size_t)c * n + d]);
+                after = leg_cost_minutes(dist[(size_t)a * n + c],
+                                         lights[(size_t)a * n + c])
+                    + leg_cost_minutes(dist[(size_t)b * n + d],
+                                       lights[(size_t)b * n + d]);
                 gain = before - after;
 
                 if (gain > best_gain + 1e-12) {
@@ -408,6 +492,11 @@ static int two_opt(const double *dist, int n, int *tour,
             history[*history_count] = tour_length(dist, n, tour);
             (*history_count)++;
         }
+        if (history_time != NULL && history_time_count != NULL
+            && *history_time_count < max_history_time) {
+            history_time[*history_time_count] = route_total_minutes(dist, lights, n, tour);
+            (*history_time_count)++;
+        }
     }
 
     return passes;
@@ -419,12 +508,19 @@ int main(int argc, char **argv)
     const char *json_path = (argc > 2) ? argv[2] : getenv("TSP_RESULT_JSON");
     Point *points;
     double *dist;
+    int *lights;
     double *history;
+    double *history_time;
     int *tour;
     int n;
     int passes;
     int history_count = 0;
+    int history_time_count = 0;
     double total_km;
+    double total_minutes;
+    int light_count;
+    int converged;
+    unsigned long long tour_hash;
     double t_start;
     double t_end;
     double t1;
@@ -451,30 +547,53 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    int depot_index = find_depot_index(points, n);
+    if (depot_index < 0) {
+        fprintf(stderr, "ERROR: no se encontro el punto con id=0\n");
+        free(points);
+        return EXIT_FAILURE;
+    }
+    if (depot_index > 0) {
+        Point depot = points[0];
+        points[0] = points[depot_index];
+        points[depot_index] = depot;
+    }
+
     t_start = now_seconds();
 
     dist = build_distance_matrix(points, n);
+    lights = build_light_matrix(dist, n);
 
     tour = malloc((size_t)n * sizeof(int));
     if (tour == NULL) {
         fprintf(stderr, "ERROR: memoria insuficiente para la ruta\n");
+        free(lights);
         free(dist);
         free(points);
         return EXIT_FAILURE;
     }
 
     history = malloc((size_t)MAX_HISTORY * sizeof(double));
-    if (history == NULL) {
+    history_time = malloc((size_t)MAX_HISTORY * sizeof(double));
+    if (history == NULL || history_time == NULL) {
         fprintf(stderr, "ERROR: memoria insuficiente para el historial\n");
+        free(history_time);
+        free(history);
         free(tour);
+        free(lights);
         free(dist);
         free(points);
         return EXIT_FAILURE;
     }
 
-    nearest_neighbor(dist, n, tour);
-    passes = two_opt(dist, n, tour, history, MAX_HISTORY, &history_count);
+    nearest_neighbor(dist, lights, n, tour);
+    passes = two_opt(dist, lights, n, tour, history, MAX_HISTORY, &history_count,
+                     history_time, MAX_HISTORY, &history_time_count);
     total_km = tour_length(dist, n, tour);
+    total_minutes = route_total_minutes(dist, lights, n, tour);
+    light_count = route_light_count(lights, n, tour);
+    converged = passes < MAX_PASSES;
+    tour_hash = tour_hash_ids(points, tour, n);
     t_end = now_seconds();
     t1 = t_end - t_start;
 
@@ -483,7 +602,7 @@ int main(int argc, char **argv)
     printf("============================================================\n");
     printf(" Archivo de datos  : %s\n", csv_path);
     printf(" Puntos cargados   : %d\n", n);
-    printf(" Metodo            : vecino mas cercano + 2-opt\n");
+    printf(" Metodo            : vecino mas cercano + 2-opt por tiempo con semaforos\n");
     printf("------------------------------------------------------------\n");
     printf(" Ruta encontrada (deposito -> ... -> deposito):\n");
 
@@ -497,6 +616,9 @@ int main(int argc, char **argv)
     printf("   [%2d] regreso al deposito (id=%d)\n", n, points[tour[0]].id);
     printf("------------------------------------------------------------\n");
     printf(" Distancia total   : %.6f km\n", total_km);
+    printf(" Semaforos         : %d (%.0f s espera efectiva)\n",
+           light_count, light_count * TRAFFIC_LIGHT_WAIT_SEC * TRAFFIC_LIGHT_STOP_PROB);
+    printf(" Tiempo total est. : %.2f min\n", total_minutes);
     printf(" Pasadas 2-opt     : %d\n", passes);
     printf("============================================================\n");
     printf("=== TIEMPO DE EJECUCIÓN ===\n");
@@ -504,14 +626,19 @@ int main(int argc, char **argv)
     printf("Tiempo Secuencial (T1): %.6f milisegundos\n", t1 * 1e3);
 
     if (write_result_json(json_path, csv_path, points, tour, n,
-                          passes, total_km, history, history_count, t1) == 0) {
+                          passes, total_km, light_count, total_minutes,
+                          converged, tour_hash,
+                          history, history_count,
+                          history_time, history_time_count, t1) == 0) {
         printf(" JSON exportado    : %s\n", json_path);
     }
 
     printf("============================================================\n");
 
+    free(history_time);
     free(history);
     free(tour);
+    free(lights);
     free(dist);
     free(points);
 

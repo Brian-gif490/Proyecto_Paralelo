@@ -59,7 +59,8 @@ Proyecto/
 └── web/
     ├── index.html
     └── assets/
-        └── camion.png
+        ├── camion.png
+        └── camion_2.png
 ```
 
 ## 4. Requisitos previos
@@ -192,7 +193,8 @@ Salida esperada (los tiempos varían según el hardware):
 ============================================================
  Archivo de datos  : data/puntos_yacuiba.csv
  Puntos cargados   : 20
- Metodo            : vecino mas cercano + 2-opt
+  Metodo            : vecino mas cercano + 2-opt por tiempo con semaforos
+
 ------------------------------------------------------------
  Ruta encontrada (deposito -> ... -> deposito):
    [ 0] id=0   Deposito Central                 (-22.037000, -63.677000)
@@ -200,8 +202,11 @@ Salida esperada (los tiempos varían según el hardware):
    ...
    [20] regreso al deposito (id=0)
 ------------------------------------------------------------
- Distancia total   : 10.591429 km
- Pasadas 2-opt     : 6
+  Distancia total   : 10.783978 km
+  Semaforos         : 20 (720 s espera efectiva)
+  Tiempo total est. : 132.88 min
+  Pasadas 2-opt     : 6
+
 ============================================================
 === TIEMPO DE EJECUCIÓN ===
 Tiempo Secuencial (T1): 0.0001 segundos
@@ -211,6 +216,8 @@ Tiempo Secuencial (T1): 0.053778 milisegundos
 ```
 
 La medición de `T1` utiliza `clock_gettime(CLOCK_MONOTONIC)`, que es un reloj monotónico de alta resolución y no se ve afectado por ajustes del reloj del sistema. `T1` incluye la construcción de la matriz de distancias y la fase de optimización (vecino más cercano + 2-opt), pero excluye la lectura del archivo CSV.
+
+La optimización ya no elige solo por distancia: cada arista incorpora semáforos estimados (`1.4` por km, redondeado y con mínimo `1` cuando el tramo supera `0.05` km), velocidad media de `25 km/h`, espera media de `45 s` por semáforo con probabilidad de parada del `80%` (espera efectiva de `36 s`) y `5 min` de servicio por parada. El criterio de selección es el tiempo total estimado; por eso la ruta óptima pasa a `10.783978 km / 132.88 min`. La tabla web muestra para cada candidata distancia, semáforos, espera y tiempo total, y el ETA incluye la espera acumulada hasta cada parada.
 
 ## 9. Ejecución del TSP paralelo MPI/OpenMP
 
@@ -248,8 +255,11 @@ Salida esperada (el orden de las líneas de ranks puede variar):
 ============================================================
  TSP paralelo MPI/OpenMP - Recoleccion de residuos solidos
 ============================================================
- Distancia total   : 10.591429 km
- Pasadas 2-opt     : 6
+  Distancia total   : 10.783978 km
+  Semaforos         : 20 (720 s espera efectiva)
+  Tiempo total est. : 132.88 min
+  Pasadas 2-opt     : 6
+
 ============================================================
 === TIEMPO DE EJECUCIÓN ===
 Tiempo Paralelo (Tp) con 3 nodos: 0.0484 segundos
@@ -257,12 +267,12 @@ Tiempo Paralelo (Tp) con 3 procesos: 0.0484 segundos
 Tiempo Secuencial (T1) de referencia: 0.0001 segundos
 Speedup (T1/Tp)    : 0.0011x
 Eficiencia         : 0.0%
-[VERIFICACIÓN] ¡Éxito! La ruta paralela coincide exactamente con la solución óptima esperada, distancia mínima: 10.591429 km
+[VERIFICACIÓN] ¡Éxito! La ruta paralela coincide exactamente con la solución óptima esperada, distancia mínima: 10.783978 km
  JSON de métricas  : web/data/metricas_cluster.json
 ============================================================
 ```
 
-La verificación es correcta cuando la distancia paralela coincide con la referencia secuencial dentro de una tolerancia de `1e-6` km. `Tp` se mide con `MPI_Wtime()` como el máximo entre todos los ranks. Las métricas se exportan a `web/data/metricas_cluster.json` para que el panel web muestre valores reales.
+La verificación es correcta cuando la distancia paralela y el tiempo total estimado coinciden con la referencia secuencial dentro de una tolerancia de `1e-6`. `Tp` se mide con `MPI_Wtime()` como el máximo entre todos los ranks. Las métricas se exportan a `web/data/metricas_cluster.json` para que el panel web muestre valores reales.
 
 ## 10. Scripts disponibles
 
@@ -441,7 +451,9 @@ La carpeta `web/` contiene un panel de monitoreo ligero que no requiere compilac
 - Marcadores numerados para las paradas del archivo `data/puntos_yacuiba.csv`.
 - Polilínea con la ruta óptima exportada por el programa C en `web/data/ruta_resultado.json`, con respaldo calculado en el navegador.
 - Icono personalizado del camión (`web/assets/camion.png`) con animación de recorrido.
-- Ventanas emergentes con la imagen del camión, nombre del barrio, hora estimada y estado de la ruta.
+- Relevo mecánico con `web/assets/camion_2.png`, despachado desde el Gobierno Autónomo Municipal de Yacuiba; si el archivo no estuviera disponible, la interfaz usa `camion.png` como respaldo.
+- Estimación de residuos por barrio, selección automática/manual de camión según capacidad y telemetría de carga planificada.
+- Ventanas emergentes con la imagen del camión, nombre del barrio, generación estimada de residuos, hora estimada y estado de la ruta.
 - Panel de métricas reales (`T1`, `Tp`, speedup y eficiencia) leídas desde `web/data/metricas_cluster.json`; la telemetría de CPU permanece ilustrativa.
 
 ### Cómo abrir la interfaz localmente
@@ -473,12 +485,70 @@ Para detener el servidor, presione `Ctrl+C` en la terminal.
 - Se recomienda abrir la interfaz mediante el servidor HTTP para que el navegador pueda leer `data/puntos_yacuiba.csv`. Si se abre directamente como archivo (`file://`), la página utiliza una copia de respaldo embebida de los mismos datos.
 - La primera carga requiere conexión a Internet para descargar Leaflet desde el CDN y las teselas del mapa (CARTO/OpenStreetMap).
 - `Tp`, speedup y eficiencia se leen de `web/data/metricas_cluster.json` después de ejecutar `scripts/run_mpi.sh`. Si el archivo no existe, el panel muestra valores de ejemplo. La telemetría de CPU sigue siendo ilustrativa.
+- El selector «Camión» permite forzar el Compactador Estándar o de Alta Capacidad; en modo `Automático` se elige según la carga estimada de la ruta. La tolva solo aumenta al llegar a cada barrio: permanece congelada mientras el camión se desplaza entre paradas y nunca se llena sola al 100%. El botón «Simular Contenedor Lleno (100%)» es el único disparador manual de tolva llena para la unidad activa: la unidad afectada se desvía al Vertedero Municipal de Yacuiba a 28 km/h mientras la siguiente unidad disponible sale desde el Gobierno Autónomo para continuar las paradas restantes, también a 28 km/h, sin esperar a que la primera termine la descarga; si la unidad activa es `camion_3`, no hay relevo posterior. Si `camion_2` sufre un percance durante el relevo (botones «camion_2 · Motor» o «camion_2 · Pinchazo»), se detiene en el punto del incidente y `camion_3` sale desde el Gobierno Autónomo hacia ese punto para tomar la ruta pendiente. Cada relevo arranca con tolva al 0% y suma carga solo al llegar a cada barrio, calculada con el peso real de los residuos recogidos y la capacidad de la unidad; el crecimiento automático se limita al 99% para reservar el 100% al botón manual de contenedor lleno. La telemetría muestra la carga de las tres unidades y la unidad activa. Los incidentes se reportan primero en una alerta modal centrada con unidad, ubicación aproximada y acción operativa; después de una pausa visible o al cerrarla, la alerta se desplaza a la «Tabla de Problemas / Incidentes» de la columna derecha, que puede minimizarse o ampliarse. La tabla de paradas permanece limpia. Durante el recorrido, al atravesar semáforos simulados los camiones reducen la velocidad, se detienen brevemente y muestran el detalle de cruces y espera en la telemetría; esa espera se añade a los ETA restantes sin bloquear la simulación.
 
 ## 17. Estado del Hito 3
 
 - [x] Paralelizar el algoritmo TSP con OpenMPI y OpenMP.
 - [x] Distribuir la exploración de vecindarios 2-opt entre procesos MPI.
 - [x] Calcular métricas de desempeño: `T1`, `Tp`, speedup y eficiencia.
-- [x] Validar que la distancia paralela coincida con la referencia secuencial.
+- [x] Validar que la distancia paralela coincida con la referencia secuencial en distancia, tiempo y `tour_hash`.
 - [x] Exportar `web/data/metricas_cluster.json` y consumirlo desde el panel web.
-- [ ] Ejecutar experimentos con instancias más grandes para observar speedup positivo; con 20 puntos el costo de comunicación MPI domina el tiempo total.
+- [x] Compartir constantes, tipos y funciones geométricas en `src/common/tsp_common.h`.
+- [x] Rechazar CSV mal formado, coordenadas inválidas, IDs duplicados y falta del depósito `id=0` con mensajes explícitos.
+- [x] Registrar `convergio` para distinguir convergencia real del límite `MAX_PASSES`.
+- [x] Añadir `scripts/bench_hito3.sh` y `scripts/bench_scaling.sh` para ejecutar barridos por `N`, `np` y `OMP_NUM_THREADS`.
+- [x] Ejecutar barridos locales de escalabilidad fuerte y débil con verificación/hash en todas las corridas.
+- [ ] Repetir el barrido en el clúster físico con varios nodos y documentar las gráficas finales del informe IEEE.
+
+### Validación básica
+
+```bash
+make clean && make
+./bin/tsp_seq data/puntos_yacuiba.csv web/data/ruta_resultado.json
+mpirun --allow-run-as-root --oversubscribe -np 3 \
+  ./bin/tsp_mpi data/puntos_yacuiba.csv web/data/metricas_cluster.json web/data/ruta_resultado.json
+```
+
+La ejecución de referencia produce `10.783978 km` y `132.88 min`. El JSON secuencial exporta `t1_segundos`, `convergio`, `tour_hash` y `tour_ids`; el JSON paralelo incluye además `tour_hash_referencia`, `hash_verificado` y `verificado=true` cuando distancia, tiempo y hash coinciden.
+
+### Barrido de escalabilidad
+
+Escalabilidad fuerte local:
+
+```bash
+EXEC_MODE=local SIZE_LIST=20,100,250 NP_LIST=1,2,3,4,6 OMP_LIST=1,2 REPEATS=2 \
+  OUT_CSV=bench_scaling_resultados.csv \
+  scripts/bench_scaling.sh
+```
+
+Escalabilidad débil controlada (`N` proporcional a `np`, 20 puntos por proceso):
+
+```bash
+EXEC_MODE=local SIZE_LIST=40,80,120 NP_LIST=1,2,4,6 OMP_LIST=1 REPEATS=2 \
+  OUT_CSV=bench_weak_scaling_resultados.csv \
+  scripts/bench_scaling.sh
+```
+
+El script genera instancias sintéticas deterministas para `N != 20` y conserva el CSV real para `N=20`. El modo clúster se activa con `EXEC_MODE=docker`:
+
+```bash
+EXEC_MODE=docker SIZE_LIST=20,100,250 NP_LIST=1,2,3,4,6 OMP_LIST=1,2 REPEATS=2 \
+  MPIRUN_ARGS='--allow-run-as-root --hostfile /app/config/hostfile --map-by node --bind-to none --mca btl ^openib --oversubscribe' \
+  OUT_CSV=bench_scaling_resultados.csv \
+  scripts/bench_scaling.sh
+```
+
+Los CSV incluyen `t1_ms`, `tp_ms`, `speedup_vs_t1`, `speedup_vs_base`, eficiencias, `verificado`, `hash_verificado`, `convergio`, distancia y `tour_hash`.
+
+Resultados locales principales:
+
+- `N=100`, `np=2`, `OMP=1`: `T1=1.184 ms`, `Tp=2.302 ms`, `speedup_vs_base=1.85x`, eficiencia `92.5 %`.
+- `N=250`, `np=2`, `OMP=1`: `T1=50.591 ms`, `Tp=29.675 ms`, `speedup_vs_base=1.60x`, eficiencia `80.0 %`.
+- `N=250`, `np=1`, `OMP=2`: `Tp=30.491 ms`, `speedup_vs_base=1.56x`, eficiencia `77.9 %`.
+- `N=20`: el arranque MPI domina; no hay ganancia real.
+- `np >= 3` en local empeora por sobre suscripción del host; debe repetirse en el clúster real.
+- Escalabilidad débil: con `N/worker=20`, `np=1` y `np=2` mantienen aproximadamente `100 %` y `99.5 %`; `np=4` y `np=6` caen por sobre suscripción.
+- Las 84 corridas de los dos CSV terminaron con `verificado=true`, `hash_verificado=true` y `convergio=true`.
+
+La comparación contra `T1` no debe usarse como speedup principal: `T1` mide solo el bloque de cómputo secuencial, mientras `Tp` incluye arranque MPI/OpenMP y comunicación. Para el informe se recomienda usar `speedup_vs_base` con `np=1`/`OMP=1` y presentar `speedup_vs_t1` solo como referencia complementaria.
